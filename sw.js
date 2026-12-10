@@ -1,4 +1,4 @@
-const CACHE = 'cctv-dism-v1';
+const CACHE = 'cctv-dism-v4';
 const FILES = ['./', './index.html'];
 
 self.addEventListener('install', e => {
