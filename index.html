@@ -231,7 +231,7 @@ if(!S.rows||!S.rows.length){
   S.rows=SEED.map(a=>{const r={Floor:'GF',Zone:a[0],'ID-CAM':a[1],'Start Date':a[2],Room:a[3],Keterangan:a[4],'CAT-CCTV':'Indoor',Catatan:''};TASKS.forEach(t=>r[t]='');return r});
   S.seed=true;
 }
-const DEFAULT_URL='https://script.google.com/macros/s/AKfycbzVg5c0MpUlxJnAvH40tp2Ywa9dIdOJQbZaxO-3n7K5KwRaqTkPgGL1gZCm8tLrncTApA/exec';
+const DEFAULT_URL='https://script.google.com/macros/s/AKfycbyACRgPfayW5I-lwUvyzKCOINofzW_c-EBgOY-5pazOUBG6tfA2iKH6j6g6z3UTaP2i/exec';
 let CFG=load('cctv_cfg',{});
 CFG=Object.assign({url:DEFAULT_URL,session:'',username:'',name:'',role:''},CFG);
 delete CFG.token; // token bersama versi lama tidak dipakai lagi
