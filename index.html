@@ -295,6 +295,7 @@ const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))||d}catch(e){re
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let S=load('cctv_state',{rows:[],queue:[],reports:[],last:null});
 S.reports=S.reports||[];
+{const q=load('cctv_queue',null);if(Array.isArray(q))S.queue=q;S.queue=S.queue||[]} // antrian disimpan terpisah agar cepat & aman
 const SEED=[['A','IN-001','22-Oct-26','MMR-A','MMR-A'],['A','IN-002','22-Oct-26','MMR-A','MMR-A'],['A','IN-003','22-Oct-26','Lift Service','Depan Lift Service'],['A','IN-004','22-Oct-26','CRAH','Depan Pintu CRAH'],['A','IN-005','22-Oct-26','Staging Room','Staging Room'],['A','IN-006','22-Oct-26','Staging Room','Staging Room'],['A','IN-007','22-Oct-26','Staging Room','Pintu Staging Room'],['A','IN-008','23-Oct-26','PDU Room','PDU-L1-S1-1A2'],['A','IN-009','23-Oct-26','PDU Room','PDU-L1-S1-1B2']];
 if(!S.rows||!S.rows.length){
   S.rows=SEED.map(a=>{const r={Floor:'GF',Zone:a[0],'ID-CAM':a[1],'Start Date':a[2],Room:a[3],Keterangan:a[4],'CAT-CCTV':'Indoor',Catatan:''};TASKS.forEach(t=>r[t]='');return r});
@@ -309,7 +310,10 @@ const isAdmin=()=>CFG.role==='admin';
 let syncing=false,saving=false,photos=[];
 const F={q:'',floor:'',zone:'',st:''};
 
-const save=()=>{try{localStorage.setItem('cctv_state',JSON.stringify(S))}catch(e){toast('Penyimpanan perangkat penuh')}};
+let svT=null;
+function flushSave(){clearTimeout(svT);svT=null;try{const d=Object.assign({},S);delete d.queue;localStorage.setItem('cctv_state',JSON.stringify(d))}catch(e){toast('Penyimpanan perangkat penuh')}}
+const save=()=>{try{localStorage.setItem('cctv_queue',JSON.stringify(S.queue))}catch(e){toast('Penyimpanan perangkat penuh')}clearTimeout(svT);svT=setTimeout(flushSave,700)};
+const debounce=(f,ms)=>{let t;return(...a)=>{clearTimeout(t);t=setTimeout(()=>f(...a),ms)}};
 const p2=n=>String(n).padStart(2,'0');
 const ymd=d=>d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate());
 const hms=d=>p2(d.getHours())+':'+p2(d.getMinutes())+':'+p2(d.getSeconds());
@@ -327,7 +331,8 @@ const pct=r=>Math.round(nDone(r)/TASKS.length*100);
 let tt;function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('s');clearTimeout(tt);tt=setTimeout(()=>t.classList.remove('s'),2600)}
 
 /* ---------- IndexedDB untuk foto ---------- */
-const idb=()=>new Promise((res,rej)=>{const r=indexedDB.open('cctv_photos',1);r.onupgradeneeded=()=>r.result.createObjectStore('p');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)});
+let idbP=null;
+const idb=()=>idbP||(idbP=new Promise((res,rej)=>{const r=indexedDB.open('cctv_photos',1);r.onupgradeneeded=()=>r.result.createObjectStore('p');r.onsuccess=()=>{const d=r.result;d.onclose=()=>{idbP=null};d.onversionchange=()=>{d.close();idbP=null};res(d)};r.onerror=()=>{idbP=null;rej(r.error)}}));
 async function pPut(k,v){const d=await idb();return new Promise((res,rej)=>{const t=d.transaction('p','readwrite');t.objectStore('p').put(v,k);t.oncomplete=res;t.onerror=()=>rej(t.error)})}
 async function pGet(k){const d=await idb();return new Promise((res,rej)=>{const q=d.transaction('p').objectStore('p').get(k);q.onsuccess=()=>res(q.result);q.onerror=()=>rej(q.error)})}
 async function pDel(k){try{const d=await idb();d.transaction('p','readwrite').objectStore('p').delete(k)}catch(e){}}
@@ -347,8 +352,13 @@ function push(op){
   clearTimeout(push.t);push.t=setTimeout(()=>sync(false),1500);
 }
 async function call(body){
-  const r=await fetch(CFG.url,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(Object.assign({session:CFG.session},body))});
-  const j=await r.json();
+  const ac=new AbortController(),to=setTimeout(()=>ac.abort(),(body.ops&&body.ops.length)?120000:45000);
+  let j;
+  try{
+    const r=await fetch(CFG.url,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(Object.assign({session:CFG.session},body)),signal:ac.signal});
+    j=await r.json();
+  }catch(e){throw e.name==='AbortError'?new Error('Server lambat merespons, coba lagi'):e}
+  finally{clearTimeout(to)}
   if(!j.ok){if(j.code==='AUTH'){forceLogout()}const e=new Error(j.error||'Server menolak');e.code=j.code;throw e}
   if(j.user){CFG.name=j.user.name;CFG.role=j.user.role;saveCfg()}
   return j;
@@ -359,21 +369,29 @@ async function sync(manual){
   if(!CFG.url){if(manual){toast('Isi URL server');openCfg()}return}
   if(!navigator.onLine){if(manual)toast('Offline – data aman tersimpan di perangkat');return}
   syncing=true;status();
+  let changed=false;
   try{
     let j=null;
     while(S.queue.length){               // kirim satu per satu agar payload foto kecil & aman
-      const op=S.queue[0],ph={};
+      const op=S.queue[0],ph={},more=S.queue.length>1;
       if(op.type==='report'||op.type==='absen'||op.type==='ijin')for(const pid of op.photos||[]){const d=await pGet(pid);if(d)ph[pid]=d}
-      j=await call({ops:[op],photos:ph});
-      S.queue.shift();(op.photos||[]).forEach(pDel);save();status();
+      j=await call({ops:[op],photos:ph,more:more}); // more=true → server tidak membaca ulang seluruh data
+      S.queue.shift();(op.photos||[]).forEach(pDel);save();status();changed=true;
+      if(more||j.partial)j=null;
     }
-    if(!j)j=await call({ops:[]});
-    S.rows=j.rows;S.reports=j.reports||[];if(j.targets)S.targets=j.targets;S.mos=j.mos||S.mos||[];if(j.mosNeed)S.mosNeed=j.mosNeed;S.absen=j.absen||[];S.ijin=j.ijin||[];S.sites=j.sites||[];if(j.absenCfg)S.absenCfg=j.absenCfg;S.staff=j.staff||[];
-    S.queue.forEach(o=>applyOp(S.rows,o));
-    S.last=Date.now();S.seed=false;save();
-    if(manual)toast('Sinkron berhasil ✓');
+    const stale=!S.fullAt||Date.now()-S.fullAt>300000;
+    if(!j)j=await call({ops:[],ver:(manual||stale||!S.ver)?'':S.ver});
+    if(j.unchanged){S.last=Date.now();save();if(manual)toast('Data sudah terbaru ✓')}
+    else{
+      S.rows=j.rows;S.reports=j.reports||[];if(j.targets)S.targets=j.targets;S.mos=j.mos||S.mos||[];if(j.mosNeed)S.mosNeed=j.mosNeed;S.absen=j.absen||[];S.ijin=j.ijin||[];S.sites=j.sites||[];if(j.absenCfg)S.absenCfg=j.absenCfg;S.staff=j.staff||[];
+      S.ver=j.ver||'';S.fullAt=Date.now();
+      S.queue.forEach(o=>applyOp(S.rows,o));
+      S.last=Date.now();S.seed=false;save();changed=true;
+      if(manual)toast('Sinkron berhasil ✓');
+    }
   }catch(e){if(manual)toast('Gagal sinkron: '+e.message)}
-  syncing=false;render();
+  syncing=false;
+  if(changed||manual)render();else status(); // polling tanpa perubahan tidak menggambar ulang UI
 }
 function status(){
   const n=S.queue.length,on=navigator.onLine,el=$('#st');
@@ -443,14 +461,17 @@ async function compress(file,l1,l2){
 async function addFiles(files){
   const id=curCamId();
   if(!id){toast('Pilih / isi ID Camera dulu');return}
-  for(const f of files){
-    if(photos.length>=MAXP){toast('Maksimal '+MAXP+' foto per laporan');break}
+  const room=MAXP-photos.length;
+  if(files.length>room)toast('Maksimal '+MAXP+' foto per laporan');
+  const meta=id+' · '+$('#iFloor').value+'/'+$('#iZone').value+' · '+(CFG.name||'-');
+  const out=await Promise.all(files.slice(0,Math.max(0,room)).map(async f=>{
     try{
       const d=new Date();
-      const data=await compress(f,fmtView(d),id+' · '+$('#iFloor').value+'/'+$('#iZone').value+' · '+(CFG.name||'-'));
-      photos.push({id:'p'+Date.now()+Math.random().toString(36).slice(2,7),data,kb:Math.round(data.length*.75/1024),t:hms(d)});
-    }catch(e){toast('Foto gagal diproses')}
-  }
+      const data=await compress(f,fmtView(d),meta);
+      return {id:'p'+Date.now()+Math.random().toString(36).slice(2,7),data,kb:Math.round(data.length*.75/1024),t:hms(d)};
+    }catch(e){toast('Foto gagal diproses');return null}
+  }));
+  out.forEach(p=>{if(p&&photos.length<MAXP)photos.push(p)});
   renderPhotos();
 }
 function renderPhotos(){
@@ -476,15 +497,15 @@ async function saveReport(){
   try{
     const now=new Date(),id='r'+now.getTime()+Math.random().toString(36).slice(2,6);
     const pids=[];
-    for(const p of photos){await pPut(p.id,p.data);pids.push(p.id)}
+    await Promise.all(photos.map(p=>pPut(p.id,p.data)));photos.forEach(p=>pids.push(p.id));
     if(isNew){const row={Floor:fl,Zone:zn,'ID-CAM':camId,'Start Date':startFmt(today()),Room:$('#iRoom').value.trim(),Keterangan:$('#iRoom').value.trim(),'CAT-CCTV':$('#iCat').value,Catatan:''};
       TASKS.forEach(t=>row[t]='');push({type:'add',row,ts:now.getTime()-1})}
     push({type:'report',id,ts:now.getTime(),at:fmtAt(now),by:CFG.name||'',floor:fl,zone:zn,camId,
       room:$('#iRoom').value.trim(),cat:$('#iCat').value,st,note,photos:pids});
-    await sleep(Math.max(0,1000-(Date.now()-t0)));
+    await sleep(Math.max(0,250-(Date.now()-t0)));
     btn.className='save ok';btn.innerHTML=CHECK+' Tersimpan';
     toast(navigator.onLine&&CFG.url?'Tersimpan – mengirim ke Google Sheets…':'Tersimpan di perangkat – akan terkirim saat online');
-    await sleep(1300);
+    await sleep(450);
     photos=[];renderPhotos();$('#iNote').value='';$('#iNewId').value='';$('#iId').value=camId;loadCam();
   }catch(e){toast('Gagal menyimpan: '+e.message)}
   btn.className='save';btn.innerHTML='💾 Simpan Laporan';saving=false;
@@ -846,7 +867,7 @@ function absenGps(){
   bi.textContent=d.i?'✔ IN '+d.i.time.slice(0,5):'🟢 Absen IN';
   bo.textContent=d.o?'✔ OUT '+d.o.time.slice(0,5):'🔴 Absen OUT';
 }
-setInterval(()=>{const c=$('#abClock');if(c)c.textContent=hms(new Date())},1000);
+setInterval(()=>{if(document.hidden)return;const c=$('#abClock');if(c)c.textContent=hms(new Date())},1000);
 
 /* --- laporan: riwayat / harian / bulanan --- */
 function absenReport(){
@@ -934,16 +955,16 @@ function runSubmit(title,labels,work){
     const btn=o.querySelector('#subOk');btn.classList.add('h');
     let last=Date.now(),cur=-1;
     const paint=()=>{ul.querySelectorAll('li').forEach((li,i)=>li.className=i<cur?'done':i===cur?'act':'');bar.style.width=Math.max(4,Math.round(cur/labels.length*100))+'%'};
-    const step=async i=>{const w=520-(Date.now()-last);if(w>0)await sleep(w);cur=i;last=Date.now();paint();o.querySelector('.subs').textContent=labels[i]+'…'};
+    const step=async i=>{const w=160-(Date.now()-last);if(w>0)await sleep(w);cur=i;last=Date.now();paint();o.querySelector('.subs').textContent=labels[i]+'…'};
     const close=v=>{o.classList.add('h');resolve(v)};
     try{
       const res=await work(step)||{};
-      const w=520-(Date.now()-last);if(w>0)await sleep(w);
-      cur=labels.length;paint();bar.style.width='100%';await sleep(250);
+      const w=160-(Date.now()-last);if(w>0)await sleep(w);
+      cur=labels.length;paint();bar.style.width='100%';await sleep(120);
       box.className='subbox '+(res.queued?'warn':'ok');
       o.querySelector('.subt').textContent=res.title||'Berhasil';o.querySelector('.subs').textContent=res.sub||'';
       btn.textContent='Selesai';btn.classList.remove('h');btn.onclick=()=>close(true);
-      setTimeout(()=>{if(!o.classList.contains('h'))close(true)},res.queued?4200:3000);
+      setTimeout(()=>{if(!o.classList.contains('h'))close(true)},res.queued?3500:1800);
     }catch(e){
       box.className='subbox er';o.querySelector('.subt').textContent='Gagal';o.querySelector('.subs').textContent=e.message||'Terjadi kesalahan';
       btn.textContent='Tutup';btn.classList.remove('h');btn.onclick=()=>close(false);
@@ -1407,8 +1428,12 @@ async function changePw(){
 }
 
 /* ---------- render & event ---------- */
-function render(){status();buildSelects();filters();list();summary();mosView();report();mosReport();if($('#s-absen').classList.contains('a'))absenView();applyUser()}
-function showTab(t){onTab(t);document.querySelectorAll('.sec').forEach(e=>e.classList.toggle('a',e.id==='s-'+t));document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('a',b.dataset.tab===t))}
+const TAB_R={input:()=>buildSelects(),field:()=>{filters();list()},sum:()=>summary(),mos:()=>mosView(),rep:()=>{report();mosReport()}};
+const dirty=new Set();
+const curTab=()=>{const a=document.querySelector('.sec.a');return a?a.id.slice(2):'input'};
+function renderTab(t){dirty.delete(t);if(TAB_R[t])TAB_R[t]()}
+function render(){status();applyUser();Object.keys(TAB_R).forEach(t=>dirty.add(t));const t=curTab();if(t==='absen')absenView();else renderTab(t)}
+function showTab(t){onTab(t);document.querySelectorAll('.sec').forEach(e=>e.classList.toggle('a',e.id==='s-'+t));document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('a',b.dataset.tab===t));if(dirty.has(t))renderTab(t)}
 
 document.addEventListener('click',e=>{
   const c=e.target.closest('[data-id]');if(c){pickCam(c.dataset.id);return}
@@ -1462,12 +1487,12 @@ document.addEventListener('change',e=>{
 });
 $('#iFloor').onchange=()=>{buildSelects();loadCam()};
 $('#iZone').onchange=()=>{buildSelects();loadCam()};
-$('#iQ').oninput=()=>{
+$('#iQ').oninput=debounce(()=>{
   buildSelects();
   const ids=[...$('#iId').options].map(o=>o.value).filter(Boolean);
   if(ids.length===1){const r=find(ids[0]);$('#iId').value=ids[0];if(r){$('#iFloor').value=r.Floor;$('#iZone').value=r.Zone}loadCam()}
   else if(!$('#iId').value)loadCam();
-};
+},120);
 $('#iQ').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();e.target.blur()}};
 $('#iId').onchange=()=>{const r=find($('#iId').value);if(r){$('#iFloor').value=r.Floor;$('#iZone').value=r.Zone;buildSelects();$('#iId').value=r['ID-CAM']}loadCam()};
 $('#stRows').addEventListener('change',e=>{if(e.target.matches('select'))markSel(e.target)});
@@ -1481,23 +1506,24 @@ $('#cfgBtn').onclick=openCfg;
 $('#lForm').addEventListener('submit',doLogin);
 $('#lEye').onclick=()=>{const i=$('#lP');i.type=i.type==='password'?'text':'password'};
 $('#addBtn').onclick=openAdd;
-$('#q').oninput=e=>{F.q=e.target.value;list()};
+{const dl=debounce(list,120);$('#q').oninput=e=>{F.q=e.target.value;dl()}}
 $('#fFloor').onchange=e=>{F.floor=e.target.value;list()};
 $('#fZone').onchange=e=>{F.zone=e.target.value;list()};
 $('#fSt').onchange=e=>{F.st=e.target.value;list()};
 $('#repDate').value=today();$('#repDate').onchange=report;
 window.addEventListener('online',()=>{status();toast('Kembali online – menyinkron…');sync(false)});
 window.addEventListener('offline',()=>{status();toast('Offline – data disimpan di perangkat')});
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync(false)});
-setInterval(()=>sync(false),60000);
-setInterval(tick,1000);
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(svT)flushSave()}else sync(false)});
+window.addEventListener('pagehide',()=>{if(svT)flushSave()});
+setInterval(()=>{if(!document.hidden)sync(false)},60000);
+setInterval(()=>{if(!document.hidden)tick()},1000);
 
 /* PWA: manifest + service worker (aktif jika dihosting via HTTPS) */
 try{
   const m={name:'CCTV DISM – Laporan Harian',short_name:'CCTV DISM',display:'standalone',start_url:'./',background_color:'#0b5ed7',theme_color:'#0b5ed7',
     icons:[{src:'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="20" fill="#0b5ed7"/><text x="50" y="68" font-size="52" text-anchor="middle">📷</text></svg>'),sizes:'any',type:'image/svg+xml'}]};
   const l=document.createElement('link');l.rel='manifest';l.href=URL.createObjectURL(new Blob([JSON.stringify(m)],{type:'application/json'}));document.head.appendChild(l);
-  if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});
+  if('serviceWorker' in navigator&&location.protocol==='https:'){navigator.serviceWorker.register('sw.js').catch(()=>{});navigator.serviceWorker.addEventListener('message',e=>{if(e.data==='cctv-update')toast('Versi baru tersedia – tutup lalu buka ulang aplikasi')})}
 }catch(e){}
 
 stRows();renderPhotos();tick();render();
