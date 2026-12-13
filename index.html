@@ -303,15 +303,68 @@ if(!S.rows||!S.rows.length){
 }
 const DEFAULT_URL='https://script.google.com/macros/s/AKfycbyACRgPfayW5I-lwUvyzKCOINofzW_c-EBgOY-5pazOUBG6tfA2iKH6j6g6z3UTaP2i/exec';
 let CFG=load('cctv_cfg',{});
-CFG=Object.assign({url:DEFAULT_URL,session:'',username:'',name:'',role:''},CFG);
+CFG=Object.assign({url:DEFAULT_URL,session:'',username:'',name:'',role:'',offlineMode:true,autoSync:false},CFG);
 delete CFG.token; // token bersama versi lama tidak dipakai lagi
+function saveAuthCache(u){try{localStorage.setItem('cctv_auth_cache',JSON.stringify({username:u.username,name:u.name,role:u.role,savedAt:Date.now()}))}catch(e){}}
+function getAuthCache(){return load('cctv_auth_cache',null)}
+const isOfflineMode=()=>CFG.offlineMode!==false;
 const saveCfg=()=>localStorage.setItem('cctv_cfg',JSON.stringify(CFG));
 const isAdmin=()=>CFG.role==='admin';
 let syncing=false,saving=false,photos=[];
 const F={q:'',floor:'',zone:'',st:''};
 
+const MAX_LOCAL_REPORTS=300;
+const MAX_LOCAL_MOS=500;
+function trimLocalHistory(){
+  if(Array.isArray(S.reports)&&S.reports.length>MAX_LOCAL_REPORTS){
+    S.reports=S.reports.slice().sort((a,b)=>(b.ts||0)-(a.ts||0)).slice(0,MAX_LOCAL_REPORTS).sort((a,b)=>(a.ts||0)-(b.ts||0));
+  }
+  if(Array.isArray(S.mos)&&S.mos.length>MAX_LOCAL_MOS){
+    S.mos=S.mos.slice().sort((a,b)=>(b.ts||0)-(a.ts||0)).slice(0,MAX_LOCAL_MOS).sort((a,b)=>(a.ts||0)-(b.ts||0));
+  }
+  cleanupOrphanPhotos();
+}
+async function cleanupOrphanPhotos(){
+  try{
+    const keep=new Set();
+    (S.queue||[]).forEach(op=>(op.photos||[]).forEach(pid=>keep.add(String(pid))));
+    if(Array.isArray(photos))photos.forEach(p=>{if(p&&p.id)keep.add(String(p.id))});
+    if(typeof ijPh!=='undefined'&&Array.isArray(ijPh))ijPh.forEach(p=>{if(p&&p.id)keep.add(String(p.id))});
+    const d=await idb();
+    const tx=d.transaction('p','readwrite');
+    const store=tx.objectStore('p');
+    const req=store.getAllKeys();
+    req.onsuccess=()=>{
+      (req.result||[]).forEach(k=>{if(!keep.has(String(k)))store.delete(k)});
+    };
+  }catch(e){}
+}
+async function clearLocalCache(){
+  const queuedPhotos=new Set();
+  (S.queue||[]).forEach(op=>(op.photos||[]).forEach(pid=>queuedPhotos.add(String(pid))));
+  if(Array.isArray(photos))photos.forEach(p=>{if(p&&p.id)queuedPhotos.add(String(p.id))});
+  if(typeof ijPh!=='undefined'&&Array.isArray(ijPh))ijPh.forEach(p=>{if(p&&p.id)queuedPhotos.add(String(p.id))});
+  S.reports=[];S.mos=[];S.absen=[];S.ijin=[];S.ver='';S.fullAt=0;
+  let deletedPhotos=0;
+  try{
+    const d=await idb();
+    await new Promise((res,rej)=>{
+      const tx=d.transaction('p','readwrite');
+      const store=tx.objectStore('p');
+      const req=store.getAllKeys();
+      req.onsuccess=()=>{
+        (req.result||[]).forEach(k=>{
+          if(!queuedPhotos.has(String(k))){store.delete(k);deletedPhotos++}
+        });
+      };
+      tx.oncomplete=res;tx.onerror=()=>rej(tx.error);
+    });
+  }catch(e){}
+  flushSave();render();
+  toast('Cache lokal dibersihkan ('+deletedPhotos+' foto cache dihapus · '+S.queue.length+' antrian tetap aman) ✓');
+}
 let svT=null;
-function flushSave(){clearTimeout(svT);svT=null;try{const d=Object.assign({},S);delete d.queue;localStorage.setItem('cctv_state',JSON.stringify(d))}catch(e){toast('Penyimpanan perangkat penuh')}}
+function flushSave(){clearTimeout(svT);svT=null;trimLocalHistory();try{const d=Object.assign({},S);delete d.queue;localStorage.setItem('cctv_state',JSON.stringify(d))}catch(e){toast('Penyimpanan perangkat penuh – bersihkan cache lokal')}}
 const save=()=>{try{localStorage.setItem('cctv_queue',JSON.stringify(S.queue))}catch(e){toast('Penyimpanan perangkat penuh')}clearTimeout(svT);svT=setTimeout(flushSave,700)};
 const debounce=(f,ms)=>{let t;return(...a)=>{clearTimeout(t);t=setTimeout(()=>f(...a),ms)}};
 const p2=n=>String(n).padStart(2,'0');
@@ -347,9 +400,9 @@ function applyOp(rows,op){
   }
 }
 function push(op){
-  op.ts=op.ts||Date.now();op.by=op.by||CFG.name||'';
+  op.ts=op.ts||Date.now();op.by=op.by||CFG.name||CFG.username||'Petugas Lokal';
   applyOp(S.rows,op);S.queue.push(op);save();render();
-  clearTimeout(push.t);push.t=setTimeout(()=>sync(false),1500);
+  if(!isOfflineMode()&&CFG.autoSync){clearTimeout(push.t);push.t=setTimeout(()=>sync(false),1500)}
 }
 async function call(body){
   const ac=new AbortController(),to=setTimeout(()=>ac.abort(),(body.ops&&body.ops.length)?120000:45000);
@@ -360,14 +413,15 @@ async function call(body){
   }catch(e){throw e.name==='AbortError'?new Error('Server lambat merespons, coba lagi'):e}
   finally{clearTimeout(to)}
   if(!j.ok){if(j.code==='AUTH'){forceLogout()}const e=new Error(j.error||'Server menolak');e.code=j.code;throw e}
-  if(j.user){CFG.name=j.user.name;CFG.role=j.user.role;saveCfg()}
+  if(j.user){CFG.name=j.user.name;CFG.role=j.user.role;saveCfg();saveAuthCache(j.user)}
   return j;
 }
 async function sync(manual){
   if(syncing)return;
-  if(!CFG.session){showLogin();return}
+  if(isOfflineMode()&&!manual){status();return}
+  if(!navigator.onLine){status();if(manual)toast('Offline – semua update & stok aman di lokal');return}
   if(!CFG.url){if(manual){toast('Isi URL server');openCfg()}return}
-  if(!navigator.onLine){if(manual)toast('Offline – data aman tersimpan di perangkat');return}
+  if(!CFG.session){if(manual)showLogin('Sesi server belum aktif – silakan login untuk sinkron');return}
   syncing=true;status();
   let changed=false;
   try{
@@ -381,12 +435,12 @@ async function sync(manual){
     }
     const stale=!S.fullAt||Date.now()-S.fullAt>300000;
     if(!j)j=await call({ops:[],ver:(manual||stale||!S.ver)?'':S.ver});
-    if(j.unchanged){S.last=Date.now();save();if(manual)toast('Data sudah terbaru ✓')}
+    if(j.unchanged){S.last=Date.now();trimLocalHistory();save();if(manual)toast('Data sudah terbaru ✓')}
     else{
       S.rows=j.rows;S.reports=j.reports||[];if(j.targets)S.targets=j.targets;S.mos=j.mos||S.mos||[];if(j.mosNeed)S.mosNeed=j.mosNeed;S.absen=j.absen||[];S.ijin=j.ijin||[];S.sites=j.sites||[];if(j.absenCfg)S.absenCfg=j.absenCfg;S.staff=j.staff||[];
       S.ver=j.ver||'';S.fullAt=Date.now();
       S.queue.forEach(o=>applyOp(S.rows,o));
-      S.last=Date.now();S.seed=false;save();changed=true;
+      S.last=Date.now();S.seed=false;trimLocalHistory();save();changed=true;
       if(manual)toast('Sinkron berhasil ✓');
     }
   }catch(e){if(manual)toast('Gagal sinkron: '+e.message)}
@@ -394,9 +448,11 @@ async function sync(manual){
   if(changed||manual)render();else status(); // polling tanpa perubahan tidak menggambar ulang UI
 }
 function status(){
-  const n=S.queue.length,on=navigator.onLine,el=$('#st');
-  el.className='pill '+(on?'on':'off');
-  el.textContent=(syncing?'Menyinkron…':on?'Online':'Offline')+(n?' · '+n+' antri':'');
+  const n=S.queue.length,net=navigator.onLine,off=isOfflineMode(),el=$('#st');
+  el.className='pill '+(off?'off':(net?'on':'off'));
+  if(syncing)el.textContent='Menyinkron…'+(n?' · '+n:'');
+  else if(off)el.textContent='Offline Mode'+(n?' · '+n+' antri':'');
+  else el.textContent=(net?'Online':'No Net')+(n?' · '+n+' antri':'');
   $('#syncBtn').disabled=syncing;
 }
 
@@ -1339,16 +1395,22 @@ function xlsxSave(names,ws,widths,prefix){
 
 /* ---------- pengaturan ---------- */
 function openCfg(){
+  const off=isOfflineMode();
   $('#sheet').innerHTML='<b style="font-size:18px">Pengaturan</b>'+
-  '<div class="now" style="margin-top:10px"><span>👤</span><span><b>'+esc(CFG.name||CFG.username)+'</b><br><small style="color:var(--mu)">@'+esc(CFG.username)+' · '+esc(CFG.role||'petugas')+'</small></span></div>'+
-  '<p style="color:var(--mu);font-size:12px">Sinkron terakhir: '+(S.last?new Date(S.last).toLocaleString('id-ID'):'belum pernah')+' · Antrian: '+S.queue.length+'</p>'+
+  '<div class="now" style="margin-top:10px"><span>👤</span><span><b>'+esc(CFG.name||CFG.username||'Pengguna Lokal')+'</b><br><small style="color:var(--mu)">@'+esc(CFG.username||'-')+' · '+esc(CFG.role||'petugas')+'</small></span></div>'+
+  '<label style="display:flex;align-items:center;gap:8px;margin-top:12px;color:var(--tx);font-size:14px"><input type="checkbox" id="cfgOffMode" '+(off?'checked':'')+' style="width:auto"><span><b>Default Offline Mode</b> (kerja lokal; sync hanya saat ditekan)</span></label>'+
+  '<label style="display:flex;align-items:center;gap:8px;margin-top:8px;color:var(--tx);font-size:13px"><input type="checkbox" id="cfgAutoSync" '+(CFG.autoSync?'checked':'')+' style="width:auto"><span>Auto-sync ke server saat Online</span></label>'+
+  '<p style="color:var(--mu);font-size:12px;margin-top:10px">Sinkron terakhir: '+(S.last?new Date(S.last).toLocaleString('id-ID'):'belum pernah')+' · Antrian: <b>'+S.queue.length+'</b></p>'+
   '<div class="g2"><button class="btn g" data-close>Tutup</button><button class="btn" id="cSave">Sync sekarang</button></div>'+
+  '<button class="btn g" id="clrCacheBtn" style="margin-top:10px">🧹 Bersihkan cache lokal (antrian aman: '+S.queue.length+')</button>'+
   (isAdmin()?'<button class="btn g" id="uMenu" style="margin-top:10px">👥 Kelola pengguna</button>':'')+
   '<h3 style="margin-top:18px">Ubah password</h3>'+
   '<input id="pOld" type="password" autocomplete="current-password" placeholder="Password lama">'+
   '<input id="pNew" type="password" autocomplete="new-password" placeholder="Password baru (min. 6 karakter)" style="margin-top:8px">'+
   '<button class="btn g" id="pSave" style="margin-top:8px">Ubah password</button>'+
   '<button class="btn" id="outBtn" style="margin-top:16px;background:var(--er)">Keluar (Logout)</button>';
+  $('#cfgOffMode').onchange=e=>{CFG.offlineMode=e.target.checked;if(CFG.offlineMode)CFG.autoSync=false;saveCfg();status();toast(CFG.offlineMode?'Offline Mode aktif':'Offline Mode nonaktif')};
+  $('#cfgAutoSync').onchange=e=>{CFG.autoSync=e.target.checked;if(CFG.autoSync)CFG.offlineMode=false;saveCfg();status()};
   $('#modal').classList.remove('h');
 }
 
@@ -1377,16 +1439,28 @@ async function doLogin(ev){
   ev.preventDefault();
   const u=$('#lU').value.trim(),p=$('#lP').value,url=CFG.url||DEFAULT_URL;
   const err=m=>{$('#lErr').textContent=m};err('');
-  if(!navigator.onLine)return err('Perlu koneksi internet untuk login');
+  if(!u)return err('Isi username');
   if(S.queue.length&&CFG.username&&CFG.username.toLowerCase()!==u.toLowerCase())
-    return err('Ada '+S.queue.length+' data belum terkirim milik @'+CFG.username+'. Login sebagai akun itu dulu untuk sinkron.');
+    return err('Ada '+S.queue.length+' data belum terkirim milik @'+CFG.username+'. Masuk sebagai akun itu dulu untuk sinkron.');
   const btn=$('#lBtn');btn.disabled=true;btn.textContent='Memeriksa…';
   try{
-    const r=await fetch(url,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({action:'login',username:u,password:p})});
-    const j=await r.json();
-    if(!j.ok)throw new Error(j.error||'Login gagal');
-    CFG={url,session:j.session,username:j.user.username,name:j.user.name,role:j.user.role};saveCfg();
-    hideLogin();applyUser();render();sync(true);
+    if(!navigator.onLine){
+      const cached=getAuthCache();
+      const matchCached=cached&&cached.username.toLowerCase()===u.toLowerCase();
+      const name=matchCached?cached.name:u;
+      const role=matchCached?cached.role:(CFG.username&&CFG.username.toLowerCase()===u.toLowerCase()?(CFG.role||'petugas'):'petugas');
+      CFG=Object.assign({},CFG,{url,username:matchCached?cached.username:u,name,role,offlineMode:true});
+      saveCfg();hideLogin();applyUser();render();toast('Masuk dalam Offline Mode – data tersimpan di lokal');
+    }else{
+      const r=await fetch(url,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({action:'login',username:u,password:p})});
+      const j=await r.json();
+      if(!j.ok)throw new Error(j.error||'Login gagal');
+      CFG=Object.assign({},CFG,{url,session:j.session,username:j.user.username,name:j.user.name,role:j.user.role});
+      saveCfg();saveAuthCache(j.user);
+      hideLogin();applyUser();render();
+      if(!isOfflineMode())sync(true);
+      else toast('Login berhasil (Offline Mode aktif – tekan Sync bila ingin sinkron)');
+    }
   }catch(e){err(e.message==='Failed to fetch'?'Tidak bisa menghubungi server. Periksa URL & koneksi.':e.message)}
   btn.disabled=false;btn.textContent='Masuk';$('#lP').value='';
 }
@@ -1469,6 +1543,7 @@ document.addEventListener('click',e=>{
   const mb=e.target.closest('[data-mos]');if(mb)return openMos(+mb.dataset.mos);
   if(e.target.id==='tgSave')return saveTargets();
   if(e.target.id==='cSave'){$('#modal').classList.add('h');sync(true);return}
+  if(e.target.id==='clrCacheBtn'){if(!confirm('Hapus riwayat cache & foto tersimpan di perangkat? '+S.queue.length+' data dalam antrian tidak akan dihapus.'))return;clearLocalCache().then(()=>openCfg());return}
   if(e.target.id==='uMenu')return openUsers();
   if(e.target.id==='uBack')return openCfg();
   if(e.target.id==='uAddBtn')return userForm();
@@ -1511,11 +1586,11 @@ $('#fFloor').onchange=e=>{F.floor=e.target.value;list()};
 $('#fZone').onchange=e=>{F.zone=e.target.value;list()};
 $('#fSt').onchange=e=>{F.st=e.target.value;list()};
 $('#repDate').value=today();$('#repDate').onchange=report;
-window.addEventListener('online',()=>{status();toast('Kembali online – menyinkron…');sync(false)});
+window.addEventListener('online',()=>{status();if(!isOfflineMode()&&CFG.autoSync){toast('Kembali online – menyinkron…');sync(false)}else toast('Kembali online (Offline Mode aktif – tekan Sync untuk mengirim antrian)')});
 window.addEventListener('offline',()=>{status();toast('Offline – data disimpan di perangkat')});
-document.addEventListener('visibilitychange',()=>{if(document.hidden){if(svT)flushSave()}else sync(false)});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(svT)flushSave()}else if(!isOfflineMode()&&CFG.autoSync)sync(false)});
 window.addEventListener('pagehide',()=>{if(svT)flushSave()});
-setInterval(()=>{if(!document.hidden)sync(false)},60000);
+setInterval(()=>{if(!document.hidden&&!isOfflineMode()&&CFG.autoSync)sync(false)},60000);
 setInterval(()=>{if(!document.hidden)tick()},1000);
 
 /* PWA: manifest + service worker (aktif jika dihosting via HTTPS) */
@@ -1527,7 +1602,8 @@ try{
 }catch(e){}
 
 stRows();renderPhotos();tick();render();
-if(!CFG.session)showLogin();else sync(false);
+if(!CFG.session&&!CFG.username&&!getAuthCache())showLogin();
+else if(!isOfflineMode()&&CFG.autoSync&&CFG.session)sync(false);
 </script>
 </body>
 </html>

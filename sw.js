@@ -1,4 +1,4 @@
-const CACHE = 'cctv-dism-v5';
+const CACHE = 'cctv-dism-v6';
 const FILES = ['./', './index.html'];
 
 self.addEventListener('install', e => {
@@ -45,6 +45,6 @@ self.addEventListener('fetch', e => {
 
     if (cached) { e.waitUntil(net); return cached; }
     const res = await net;
-    return res || (await cache.match('./index.html')) || Response.error();
+    return res || (await cache.match('./index.html')) || (await cache.match('./')) || Response.error();
   })());
 });
